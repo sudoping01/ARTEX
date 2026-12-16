@@ -60,6 +60,12 @@ func TestArgvDenyAndAskCompoundAndWrapped(t *testing.T) {
 		{"chrt", "chrt -f 50 nmap -p 80 x"},
 		{"watch", "watch -n 5 nmap -p 80 x"},
 		{"watch -d permanent", "watch -d permanent nmap -p 80 x"},
+		{"watch -x exec mode", "watch -x nmap -p 80 x"},
+		{"watch -- quoted shell string", "watch -- 'nmap -p 80 x'"},
+		{"watch -n -x does not treat -x as exec", "watch -n -x 'nmap -p 80 x'"},
+		{"watch quoted shell string", "watch -n 5 'nmap -p 80 x'"},
+		{"watch compound quoted string", `watch "echo ok; nmap -p 80 x"`},
+		{"watch compound escaped semicolon", `watch echo ok \; nmap -p 80 x`},
 		{"flock", "flock -n /tmp/lock nmap -p 80 x"},
 		{"flock -c after lockfile", "flock /tmp/lock -c 'nmap -p 80 x'"},
 		{"flock -c before lockfile", "flock -n -c 'nmap -p 80 x' /tmp/lock"},
@@ -162,6 +168,10 @@ func TestArgvDenyAndAskCompoundAndWrapped(t *testing.T) {
 		{"shell script file", "bash nmap"},
 		{"shell -- before -c treats -c as script", "bash -- -c 'nmap -p 80 x'"},
 		{"find -exec echo nmap", `find . -exec echo nmap \;`},
+		{"watch benign echo nmap", "watch -n 5 echo nmap"},
+		{"watch benign grep nmap", "watch -n 5 grep nmap file"},
+		{"watch -x quoted semicolon is not sh -c", "watch -x echo 'ok; nmap'"},
+		{"watch --exec opaque arg to benign cmd", `watch --exec echo "$VAR"`},
 		{"parallel echo with nmap input", "parallel echo ::: nmap"},
 		{"parallel no command ::: echo nmap quoted", `parallel ::: "echo nmap"`},
 		{"parallel echo nmap ::: x", "parallel echo nmap ::: x"},
@@ -196,6 +206,9 @@ func TestArgvDenyAndAskCompoundAndWrapped(t *testing.T) {
 		{"shell opaque option before -c", "bash $OPT -c 'nmap -p 80 x'"},
 		{"eval opaque leading arg", "eval $CMD nmap"},
 		{"opaque command token", "$CMD -p 80 x"},
+		{"watch opaque command", `watch "$CMD"`},
+		{"watch -x opaque command", `watch -x "$CMD"`},
+		{"watch opaque arg in sh -c mode", `watch echo "$VAR"`},
 		{"nested payload depth 4 exceeds limit", `bash -c "sh -c \"bash -c 'eval \\\"nmap -p 80 x\\\"'\""`},
 	}
 
@@ -405,5 +418,29 @@ func TestTextRulesMatchShellDecodedCommand(t *testing.T) {
 		MatchTarget: "tool_input", MatchType: "regex", Pattern: rmrf, Action: "deny"}})
 	if _, ok := ic.Match("Write", []byte(`{"command":"r\\m -rf ./x"}`)); ok {
 		t.Error("a non-Bash tool input was shell-decoded")
+	}
+
+	// JSON keys match case-insensitively and the last duplicate wins, just as
+	// encoding/json decodes the Bash tool input struct.
+	for _, typ := range []string{"regex", "string"} {
+		pattern := rmrf
+		if typ == "string" {
+			pattern = "rm -rf"
+		}
+		ic.SetRulesForTest([]db.InterceptRule{{ID: 1, Name: "deny rm", Enabled: true, Priority: 100,
+			MatchTarget: "tool_input", MatchType: typ, Pattern: pattern, Action: "deny"}})
+		for _, raw := range []string{
+			`{"COMMAND":"r\\m -rf ./x"}`,
+			`{"Command":"r''m -rf ./x"}`,
+			`{"command":"echo ok","Command":"r\\m -rf ./x"}`,
+		} {
+			if _, ok := ic.Match("Bash", []byte(raw)); !ok {
+				t.Errorf("deny %s rule missed %s", typ, raw)
+			}
+		}
+		// When the last duplicate is benign, the shadowed earlier command does not run.
+		if _, ok := ic.Match("Bash", []byte(`{"command":"r\\m -rf ./x","Command":"echo ok"}`)); ok {
+			t.Errorf("deny %s rule matched shadowed earlier command", typ)
+		}
 	}
 }
